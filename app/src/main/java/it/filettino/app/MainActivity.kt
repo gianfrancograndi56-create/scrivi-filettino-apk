@@ -2,8 +2,10 @@ package it.filettino.app
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.Activity
 import android.app.Dialog
 import android.app.NotificationManager
+import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -12,11 +14,13 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Message
 import android.provider.ContactsContract
+import android.provider.MediaStore
 import android.provider.Settings
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
+import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
@@ -26,17 +30,66 @@ import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.webkit.WebSettingsCompat
 import androidx.webkit.WebViewFeature
 import com.google.firebase.FirebaseApp
 import com.google.firebase.messaging.FirebaseMessaging
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 
 class MainActivity : AppCompatActivity() {
 
     private lateinit var webView: WebView
     private var pendingWebPermissionRequest: PermissionRequest? = null
+    private var pendingFilePathCallback: ValueCallback<Array<Uri>>? = null
+    private var pendingCameraPhotoUri: Uri? = null
+    private var pendingCameraPhotoFile: File? = null
+
+    private val fileChooserLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val callback = pendingFilePathCallback
+        pendingFilePathCallback = null
+        val cameraUri = pendingCameraPhotoUri
+        val cameraFile = pendingCameraPhotoFile
+        pendingCameraPhotoUri = null
+        pendingCameraPhotoFile = null
+
+        val selectedUris = mutableListOf<Uri>()
+        if (result.resultCode == Activity.RESULT_OK) {
+            val data = result.data
+            val clipData = data?.clipData
+            if (clipData != null && clipData.itemCount > 0) {
+                for (i in 0 until clipData.itemCount) {
+                    clipData.getItemAt(i)?.uri?.let { selectedUris.add(it) }
+                }
+            } else {
+                val singleUri = data?.data ?: data?.dataString?.takeIf { it.isNotBlank() }?.let { Uri.parse(it) }
+                if (singleUri != null) {
+                    selectedUris.add(singleUri)
+                } else if (cameraUri != null && cameraFile != null && cameraFile.exists() && cameraFile.length() > 0L) {
+                    selectedUris.add(cameraUri)
+                }
+            }
+        }
+
+        val usedCameraFile = cameraUri != null && selectedUris.contains(cameraUri)
+        if (!usedCameraFile) {
+            try {
+                if (cameraFile != null && cameraFile.exists()) cameraFile.delete()
+            } catch (_: Exception) {
+            }
+        }
+
+        if (callback != null) {
+            try {
+                callback.onReceiveValue(if (selectedUris.isNotEmpty()) selectedUris.toTypedArray() else null)
+            } catch (_: Exception) {
+            }
+        }
+    }
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -118,7 +171,7 @@ class MainActivity : AppCompatActivity() {
                     info.versionCode
                 }
             } catch (_: Exception) {
-                81
+                82
             }
         }
 
@@ -131,9 +184,9 @@ class MainActivity : AppCompatActivity() {
                     @Suppress("DEPRECATION")
                     packageManager.getPackageInfo(packageName, 0)
                 }
-                info.versionName ?: "81.5"
+                info.versionName ?: "82.5"
             } catch (_: Exception) {
-                "81.5"
+                "82.5"
             }
         }
 
@@ -355,6 +408,7 @@ class MainActivity : AppCompatActivity() {
         settings.databaseEnabled = true
         settings.mediaPlaybackRequiresUserGesture = false
         settings.allowFileAccess = false
+        settings.allowContentAccess = true
         settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
         settings.setSupportMultipleWindows(true)
         settings.javaScriptCanOpenWindowsAutomatically = true
@@ -424,6 +478,14 @@ class MainActivity : AppCompatActivity() {
                         }
                     }
                 }
+            }
+
+            override fun onShowFileChooser(
+                webView: WebView?,
+                filePathCallback: ValueCallback<Array<Uri>>?,
+                fileChooserParams: FileChooserParams?
+            ): Boolean {
+                return handleShowFileChooser(filePathCallback, fileChooserParams)
             }
 
             override fun onCreateWindow(
@@ -705,5 +767,128 @@ class MainActivity : AppCompatActivity() {
             }
         } catch (_: Exception) {
         }
+    }
+
+    private fun cleanupPendingCameraFile() {
+        try {
+            pendingCameraPhotoFile?.let { file ->
+                if (file.exists()) file.delete()
+            }
+        } catch (_: Exception) {
+        }
+        pendingCameraPhotoFile = null
+        pendingCameraPhotoUri = null
+    }
+
+    private fun handleShowFileChooser(
+        filePathCallback: ValueCallback<Array<Uri>>?,
+        fileChooserParams: WebChromeClient.FileChooserParams?
+    ): Boolean {
+        if (filePathCallback == null) return false
+
+        try {
+            pendingFilePathCallback?.onReceiveValue(null)
+        } catch (_: Exception) {
+        }
+        pendingFilePathCallback = filePathCallback
+        cleanupPendingCameraFile()
+
+        val acceptTypes = fileChooserParams?.acceptTypes
+            ?.flatMap { it.split(",") }
+            ?.map { it.trim().lowercase() }
+            ?.filter { it.isNotEmpty() }
+            ?: emptyList()
+
+        val wantsImage = acceptTypes.isEmpty() || acceptTypes.any { it.startsWith("image/") || it == "*/*" }
+        val isStrictlyImage = acceptTypes.isNotEmpty() && acceptTypes.all { it.startsWith("image/") }
+        val hasExtensionOrNonMime = acceptTypes.any { it.startsWith(".") || !it.contains("/") }
+        val allowMultiple = fileChooserParams?.mode == WebChromeClient.FileChooserParams.MODE_OPEN_MULTIPLE
+        val captureEnabled = fileChooserParams?.isCaptureEnabled == true
+
+        val contentIntent = Intent(Intent.ACTION_GET_CONTENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            if (isStrictlyImage) {
+                type = if (acceptTypes.size == 1) acceptTypes[0] else "image/*"
+            } else if (acceptTypes.size == 1 && acceptTypes[0].contains("/") && !hasExtensionOrNonMime) {
+                type = acceptTypes[0]
+            } else {
+                type = "*/*"
+                val mimeOnly = acceptTypes.filter { it.contains("/") && !it.startsWith(".") }.toTypedArray()
+                if (mimeOnly.isNotEmpty() && !mimeOnly.contains("*/*")) {
+                    putExtra(Intent.EXTRA_MIME_TYPES, mimeOnly)
+                }
+            }
+            if (allowMultiple) {
+                putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+            }
+        }
+
+        var cameraIntent: Intent? = null
+        val hasCameraPermission = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.CAMERA
+        ) == PackageManager.PERMISSION_GRANTED
+        if (wantsImage && hasCameraPermission) {
+            try {
+                val photoDir = File(cacheDir, "camera_photos")
+                if (!photoDir.exists()) photoDir.mkdirs()
+                val photoFile = File.createTempFile("filettino_${System.currentTimeMillis()}_", ".jpg", photoDir)
+                val photoUri = FileProvider.getUriForFile(this, "$packageName.fileprovider", photoFile)
+                val candidate = Intent(MediaStore.ACTION_IMAGE_CAPTURE).apply {
+                    putExtra(MediaStore.EXTRA_OUTPUT, photoUri)
+                    clipData = ClipData.newRawUri("", photoUri)
+                    addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                if (candidate.resolveActivity(packageManager) != null) {
+                    pendingCameraPhotoFile = photoFile
+                    pendingCameraPhotoUri = photoUri
+                    cameraIntent = candidate
+                } else {
+                    photoFile.delete()
+                }
+            } catch (_: Exception) {
+                cleanupPendingCameraFile()
+                cameraIntent = null
+            }
+        }
+
+        return try {
+            if (captureEnabled && cameraIntent != null) {
+                fileChooserLauncher.launch(cameraIntent)
+            } else {
+                val title = if (isStrictlyImage) "Scegli una foto" else "Scegli un file"
+                val chooserIntent = Intent.createChooser(contentIntent, title).apply {
+                    if (cameraIntent != null) {
+                        putExtra(Intent.EXTRA_INITIAL_INTENTS, arrayOf(cameraIntent))
+                    }
+                }
+                fileChooserLauncher.launch(chooserIntent)
+            }
+            true
+        } catch (_: Exception) {
+            try {
+                cleanupPendingCameraFile()
+                fileChooserLauncher.launch(contentIntent)
+                true
+            } catch (_: Exception) {
+                cleanupPendingCameraFile()
+                try {
+                    pendingFilePathCallback?.onReceiveValue(null)
+                } catch (_: Exception) {
+                }
+                pendingFilePathCallback = null
+                false
+            }
+        }
+    }
+
+    override fun onDestroy() {
+        try {
+            pendingFilePathCallback?.onReceiveValue(null)
+        } catch (_: Exception) {
+        }
+        pendingFilePathCallback = null
+        cleanupPendingCameraFile()
+        super.onDestroy()
     }
 }
